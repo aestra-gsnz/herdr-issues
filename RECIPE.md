@@ -8,10 +8,11 @@ A side panel beside Files and Changes that lists the GitHub issues of the reposi
 
 - **The Issues button**, at the right end of the tab bar after Files and Changes: a 26px pill with a circle-dot icon and "Issues", `selected` while its panel shows, `chrome` otherwise, like the tab bar's own panel buttons.
 - **The panel**, in the side panel column (368px by default) as a card: 10px radius, 1px `border`, `background`.
-  - A 42px header: a green (`ansi2`) circle-dot icon, "Issues" semibold, the repository (`owner/name`, 11px, `dim`, truncated, right-aligned) and a bordered "Refresh" button with a round arrow icon, or a spinner and "Syncing".
+  - A 42px header: a green (`ansi2`) circle-dot icon, the source switch and a bordered "Refresh" button with a round arrow icon, or a spinner and "Syncing".
+  - With GitHub, a labelled field above the filter: "Repository" and a bordered button with `owner/name` and ▼. Clicking it lists "Show issues from repository" and the repositories, a check on the current one.
   - A filter area: a text field ("Filter issues") with a sort button ("Newest ▼"); below it two segmented controls, "Open 177 | Closed 100" on the left and "All | Mine" on the right.
   - The list: rows of `#number` (40px wide, `dim`) and the title (wrapping). When the focused terminal mentions issues, an "In this terminal" heading comes first with those rows (closed ones with a purple `ansi5` number), then a heading for the list below.
-  - Before any repository has been seen: a centered circle-dot icon, "No repository yet" and "Focus a terminal inside a GitHub repository and its issues show up here."
+  - Before any repository has been seen: a centered circle-dot icon, "No repository yet", "Focus a terminal inside a GitHub repository and its issues show up here." and a "Choose a repository" button.
   - In the header, a "GitHub | Linear" segmented control instead of the word "Issues". With Linear, a row above the filter holds two labelled fields: "Team" with a bordered button holding the team's name and ▼, and "Project" with the project's name or "All projects". Linear rows have a 9px status dot (hollow until work starts) and the identifier (`ENG-12`, 70px wide). Without a key: "Add a Linear API key" and where to save it, with Try again. Without a team, or when the field is clicked: "Show issues from team" and the teams (key, name, a check on the current one); the Project field lists "All projects" and the team's projects the same way.
 - **The issue dialog**, 86% by 90% of the window, drawn after github.com's issue page:
   - A top bar: the repository, a Back button after following a link, an error if the last action failed, a spinner while refreshing or saving, and Refresh, Copy, Open on GitHub and close buttons.
@@ -25,6 +26,7 @@ A side panel beside Files and Changes that lists the GitHub issues of the reposi
 ## How it behaves
 
 - The panel follows the focused terminal's folder (`panes()[i].cwd`), resolved to a repository with `gh repo view`. Each space remembers the repository its terminals were last in (across restarts): a folder outside any GitHub repository keeps it, and a space that never had one shows the empty state, never another space's repository.
+- The Repository field lists, once a session, the repositories with issues of the accounts in `data/issues/github.json` (`{ "owners": […] }`), or of the `gh` user (`gh repo list [owner] --no-archived --json nameWithOwner,hasIssuesEnabled`). A picked repository is that space's until focus moves to a terminal in another folder.
 - A repository's issues show at once from the cache. The first time, and every 6 hours, the panel fetches all open issues (up to 300) and the 100 most recently closed, in full. Every 30 seconds in between it fetches only issues updated since the last sync (`--search updated:>=…`, two minutes of overlap), in either state, and merges them. Refresh syncs now.
 - While the panel isn't the shown side panel, it doesn't sync or read terminals; showing it syncs at once.
 - Every 3 seconds it reads the focused terminal (`hc read --lines 300`) for `#123` and links to the repository's issues or pull requests, newest line first and each line left to right, up to 8. Numbers that aren't open issues are looked up once (`gh issue view`) and remembered, including ones that don't exist. A remote terminal (addressed `machine/t1`) isn't read: doing that every few seconds made typing in it lag.
@@ -62,6 +64,7 @@ A side panel beside Files and Changes that lists the GitHub issues of the reposi
 ## Done when
 
 - `herdr-app check ~/.config/herdr-app/mods/issues` passes.
+- The Repository field lists your repositories with issues; picking one shows its issues in that space, and focusing a terminal in another repository's folder switches back.
 - The tab bar shows Files, Changes and Issues; Issues opens and closes the panel, and switching spaces restores it.
 - In a terminal inside a GitHub repository, the panel lists its open issues; Closed, Mine, the filter and each sort order change the list.
 - `echo "#12"` in that terminal puts #12 under "In this terminal" within 3 seconds.
