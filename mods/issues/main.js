@@ -102,6 +102,8 @@ export default class Issues extends View {
     // Per repo: its open and recently closed issues in full, what other numbers are, and when they were synced.
     this.stores = {}; this.repos = remembered("repos"); this.logins = remembered("logins");
     this.spaceRepos = remembered("spaces"); this.repo = null;
+    // A repository picked by hand, per space, holds until focus moves to another folder.
+    this.pinned = {}; this.ownRepos = null;
     // Per space: the source (GitHub or Linear) and the Linear team; the workspace once fetched.
     this.sources = remembered("sources"); this.linearTeams = remembered("linearTeams"); this.linearWorkspace = null;
     // Per team: the project to show (none for all), and the team's projects once fetched.
@@ -271,7 +273,7 @@ export default class Issues extends View {
       try {
         const found = cwd ? await this.repoFor(cwd, on) : null;
         if (this.context() !== context) return;
-        this.pick(found, space, on);
+        this.pick(this.pinned[space] === context ? null : found, space, on);
         const repo = this.repo;
         if (!repo) return;
         const store = await this.store(repo);
@@ -285,6 +287,32 @@ export default class Issues extends View {
         if (this.again) { this.again = false; this.refresh(cx); }
       }
     });
+  }
+
+  // ---- GitHub: pick a repository from your accounts' ----
+
+  // The repositories with issues of the accounts in data/issues/github.json
+  // ({ "owners": ["name"] }), or of the gh user.
+  loadRepos(cx) {
+    if (this.ownRepos) return;
+    this.ownRepos = "loading";
+    cx.spawn(async (cx) => {
+      const config = JSON.parse(await fs.readFile(`${folder()}/github.json`, "utf8").catch(() => "{}"));
+      const owners = Array.isArray(config.owners) && config.owners.length ? config.owners.map(String) : [""];
+      const found = [];
+      for (const owner of owners) {
+        const r = await exec("gh", ["repo", "list", ...(owner ? [owner] : []), "--limit", "200", "--no-archived", "--json", "nameWithOwner,hasIssuesEnabled"]).catch(() => null);
+        if (r?.code === 0) found.push(...JSON.parse(r.stdout).filter((x) => x.hasIssuesEnabled).map((x) => x.nameWithOwner));
+      }
+      this.ownRepos = found.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+      cx.notify();
+    });
+  }
+
+  chooseRepo(repo, cx) {
+    const space = focused()?.space;
+    this.pinned[space] = this.context(); this.choosing = null;
+    this.pick(repo, space, null); this.refresh(cx); cx.notify();
   }
 
   // The dialog changed an issue: fetch just that one, so the list shows it now.
@@ -391,12 +419,12 @@ export default class Issues extends View {
   }
 
   // A labelled field (Team: Engineering ▾) that opens its options in place of the list.
-  field(name, label, value, t) {
+  field(name, label, value, t, onOpen = null) {
     return h_flex().gap(6).min_w(0).items_center().text_size(12)
       .child(div().flex_none().text_color(t.dim).child(label))
       .child(h_flex().id(`issues-${name}`).min_w(0).h(26).px(8).gap(4).items_center().rounded(7).border_1().border_color(t.border).text_color(t.muted)
         .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => { this.choosing = this.choosing === name ? null : name; cx.notify(); })
+        .on_click((_e, cx) => { this.choosing = this.choosing === name ? null : name; if (this.choosing) onOpen?.(cx); cx.notify(); })
         .child(div().min_w(0).truncate().child(value ?? "")).child(div().flex_none().text_size(9).child("▼")));
   }
 
@@ -406,7 +434,7 @@ export default class Issues extends View {
       .child(this.heading(title, t))
       .children(items.map((x) => h_flex().id(`option-${x.id ?? "none"}`).flex_none().px(10).py(7).gap(10).rounded(7).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => pick(x.id, cx))
-        .child(div().w(54).flex_none().text_color(t.dim).child(x.hint ?? "")).child(div().flex_1().min_w(0).truncate().child(x.name))
+        .when(Boolean(x.hint), (e) => e.child(div().w(54).flex_none().text_color(t.dim).child(x.hint))).child(div().flex_1().min_w(0).truncate().child(x.name))
         .child(div().text_color(t.accent).child(x.id === current ? "✓" : ""))));
   }
 
@@ -463,19 +491,19 @@ export default class Issues extends View {
       .child(h_flex().flex_none().p(2).gap(2).rounded(8).border_1().border_color(t.border)
         .child(this.segment("source-github", "GitHub", !linear, t, (_e, cx) => this.remember("sources", "github", cx)))
         .child(this.segment("source-linear", "Linear", linear, t, (_e, cx) => this.remember("sources", "linear", cx))))
-      .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).text_right().truncate().child(linear ? "" : this.repo ?? ""))
+      .child(div().flex_1())
       .child(h_flex().id("issues-refresh").h(26).px(8).gap(5).flex_none().items_center().rounded(7).border_1().border_color(t.border).text_size(12).text_color(t.muted)
         .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(retry)
         .child(this.syncing
           ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
           : div().size(12).when(this.icons, (e) => e.child(svg(icon("refresh")).size(12))))
         .child(this.syncing ? "Syncing" : "Refresh"));
-    const message = (title, body, button = null) => panel.child(header).child(v_flex().flex_1().items_center().justify_center().gap(10).px(36)
+    const message = (title, body, button = null, onClick = retry) => panel.child(header).child(v_flex().flex_1().items_center().justify_center().gap(10).px(36)
       .child(div().size(28).when(this.icons, (e) => e.child(svg(icon("issue")).size(28).text_color(t.dim))))
       .child(div().font_semibold().text_color(t.muted).text_center().child(title))
       .child(div().text_size(12).text_color(t.dim).text_center().child(body))
       .when(Boolean(button), (e) => e.child(h_flex().id("issues-retry").mt(4).h(28).px(10).items_center().rounded(7).border_1().border_color(t.border)
-        .text_size(12).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(retry).child(button))));
+        .text_size(12).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick).child(button))));
     if (linear) {
       if (this.linearError?.command) return message("Couldn't read the Linear API key", error, "Try again");
       if (this.linearError instanceof KeyError) return message("Add a Linear API key",
@@ -485,12 +513,16 @@ export default class Issues extends View {
         this.linearWorkspace.teams.map((x) => ({ id: x.id, hint: x.key, name: x.name })), team?.id, (id, cx) => this.remember("linearTeams", id, cx), t));
       if (this.choosing === "project") return panel.child(header).child(this.options("Show issues from project",
         [{ id: null, name: "All projects" }, ...(this.teamProjects[team.id] ?? [])], this.linearProject()?.id ?? null, (id, cx) => this.setProject(id, cx), t));
-    // Nothing to show until a terminal in a GitHub repo has had focus once.
-    } else if (!this.repo) return message(this.syncing ? "Looking for a repository…" : "No repository yet",
-      "Focus a terminal inside a GitHub repository and its issues show up here.");
+    } else if (this.choosing === "repo") return panel.child(header).child(this.options(this.ownRepos === "loading" ? "Loading repositories…" : "Show issues from repository",
+      Array.isArray(this.ownRepos) ? this.ownRepos.map((r) => ({ id: r, name: r })) : [], this.repo, (id, cx) => this.chooseRepo(id, cx), t));
+    // Nothing to show until a terminal in a GitHub repo has had focus once, or one is picked.
+    else if (!this.repo) return message(this.syncing ? "Looking for a repository…" : "No repository yet",
+      "Focus a terminal inside a GitHub repository and its issues show up here.", "Choose a repository",
+      (_e, cx) => { this.choosing = "repo"; this.loadRepos(cx); cx.notify(); });
     return panel
       .child(header)
       .child(v_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
+        .when(!linear, (e) => e.child(this.field("repo", "Repository", this.repo, t, (cx) => this.loadRepos(cx))))
         .when(linear, (e) => e.child(h_flex().gap(12).items_center()
           .child(this.field("team", "Team", team?.name, t))
           .child(this.field("project", "Project", this.linearProject()?.name ?? "All projects", t))))
