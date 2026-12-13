@@ -256,7 +256,12 @@ export default class Issues extends View {
   refresh(cx) {
     // Another space, source or team: the terminal's mentions were of the list before.
     if (this.key() !== this.shownKey) { this.shownKey = this.key(); this.mentioned = []; }
-    if (this.linear()) { this.ctx = this.context(); return this.refreshLinear(cx); }
+    if (this.linear()) {
+      this.ctx = this.context();
+      // Without a key, don't ask 1Password again on every sync: Try again or Refresh clears the error.
+      if (this.linError instanceof KeyError) return;
+      return this.refreshLinear(cx);
+    }
     const { cwd, on } = this.where(), context = this.context(), space = focused()?.space;
     if (context !== this.ctx) {
       // A folder seen before shows its repo's cached issues at once.
