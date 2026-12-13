@@ -4,7 +4,7 @@ import { spaces, panes, focused, exec, hc, run, layout, theme, openOverlay, clos
 import * as fs from "fs/promises";
 import { Viewer, FIELDS, copyMenu } from "./viewer.js";
 import { LinearViewer } from "./linear-viewer.js";
-import { KeyError, KEY_FILE, workspace, projects, openIssues, closedIssues, updatedSince } from "./linear.js";
+import { KeyError, KEY_FILE, workspace, projects, issue, openIssues, closedIssues, updatedSince } from "./linear.js";
 // A Linear cache older than this, without the issues' projects, starts with a full fetch.
 const LINEAR_VERSION = 3;
 import { icons, icon } from "./icons.js";
@@ -288,7 +288,8 @@ export default class Issues extends View {
   }
 
   // The dialog changed an issue: fetch just that one, so the list shows it now.
-  changed({ repo, number, on }, cx) {
+  changed({ repo, number, on, linear }, cx) {
+    if (linear) return this.changedLinear(linear, cx);
     const store = this.stores[repo];
     if (!store) return;
     cx.spawn(async (cx) => {
@@ -296,6 +297,19 @@ export default class Issues extends View {
       if (r?.code !== 0) return;
       upsert(store, [JSON.parse(r.stdout)]);
       await save(repo, store).catch(() => null);
+      cx.notify();
+    });
+  }
+
+  // A Linear issue changed in the dialog: fetch it into its team's list.
+  changedLinear(identifier, cx) {
+    const key = `linear:${identifier.split("-")[0]}`, store = this.stores[key];
+    if (!store) return;
+    cx.spawn(async (cx) => {
+      const got = await issue(identifier).catch(() => null);
+      if (!got) return;
+      upsert(store, [got]);
+      await save(key, store).catch(() => null);
       cx.notify();
     });
   }
