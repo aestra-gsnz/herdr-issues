@@ -54,6 +54,12 @@ export async function workspace() {
   return { me: d.viewer, teams: d.teams.nodes.sort((a, b) => a.name.localeCompare(b.name)) };
 }
 
+// One issue in the list's shape, after a change in the dialog.
+export async function issue(identifier) {
+  const d = await gql(`query($id: String!) { issue(id: $id) { ${FIELDS} } }`, { id: identifier });
+  return d.issue ? normalize(d.issue) : null;
+}
+
 // A team's projects, for the Project field.
 export async function projects(teamId) {
   const d = await gql(`query($id: String!) { team(id: $id) { projects(first: 100) { nodes { id name } } } }`, { id: teamId });
