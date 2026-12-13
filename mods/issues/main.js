@@ -3,7 +3,9 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, hc, run, layout, theme, openOverlay, closeOverlay, notify, props, appHome, shared, setShared } from "herdr";
 import * as fs from "fs/promises";
 import { Viewer, FIELDS, copyMenu, openUrl } from "./viewer.js";
-import { KeyError, KEY_FILE, workspace, openIssues, closedIssues, updatedSince } from "./linear.js";
+import { KeyError, KEY_FILE, workspace, projects, openIssues, closedIssues, updatedSince } from "./linear.js";
+// A Linear cache older than this, without the issues' projects, starts with a full fetch.
+const LINEAR_VERSION = 3;
 import { icons, icon } from "./icons.js";
 
 // Where the focused pane is, as the Changes panel finds it. A focused mod pane
@@ -100,6 +102,8 @@ export default class Issues extends View {
     this.spaceRepos = remembered("spaces"); this.repo = null;
     // Per space: the source (GitHub or Linear) and the Linear team; the workspace once fetched.
     this.sources = remembered("sources"); this.linearTeams = remembered("linearTeams"); this.linearWorkspace = null;
+    // Per team: the project to show (none for all), and the team's projects once fetched.
+    this.linearProjects = remembered("linearProjects"); this.teamProjects = {};
     this.query = ""; this.state = "OPEN"; this.mine = false; this.mentioned = []; this.changedAt = shared("issues.changed")?.at;
     this.input = InputState.new({ placeholder: "Filter issues" });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); cx.notify(); });
@@ -202,6 +206,11 @@ export default class Issues extends View {
   isLinear() { return this.sources[focused()?.space] === "linear"; }
   linearTeam() { return this.linearWorkspace?.teams.find((t) => t.id === this.linearTeams[focused()?.space]) ?? null; }
   // What the list shows: a repository, or linear:KEY for a team.
+  linearProject() { const id = this.linearProjects[this.linearTeam()?.id]; return this.teamProjects[this.linearTeam()?.id]?.find((p) => p.id === id) ?? null; }
+  setProject(id, cx) {
+    this.linearProjects[this.linearTeam().id] = id; localStorage.setItem("linearProjects", JSON.stringify(this.linearProjects));
+    this.choosing = null; cx.notify();
+  }
   listKey() { return this.isLinear() ? (this.linearTeam() && `linear:${this.linearTeam().key}`) : this.repo; }
 
   remember(name, value, cx) {
@@ -214,11 +223,11 @@ export default class Issues extends View {
   // As pull does for a repository: everything open and the latest closed now and
   // then, otherwise only what changed since the last sync.
   async pullLinear(team, store) {
-    const started = Date.now(), full = store.version !== VERSION || started - store.full > RESYNC;
+    const started = Date.now(), full = store.version !== LINEAR_VERSION || started - store.full > RESYNC;
     let got;
     if (full) {
       got = [...await openIssues(team.id, FULL), ...await closedIssues(team.id, CLOSED)];
-      store.issues = []; store.full = started; store.version = VERSION;
+      store.issues = []; store.full = started; store.version = LINEAR_VERSION;
     } else got = await updatedSince(team.id, new Date(store.synced - 120000).toISOString());
     upsert(store, got);
     store.synced = started;
@@ -236,6 +245,7 @@ export default class Issues extends View {
         this.linearWorkspace ??= await workspace();
         const team = this.linearTeam();
         if (!team) return;
+        this.teamProjects[team.id] ??= await projects(team.id);
         const store = await this.store(`linear:${team.key}`);
         cx.notify();
         await this.pullLinear(team, store);
@@ -319,7 +329,10 @@ export default class Issues extends View {
     });
   }
 
-  issues() { return this.stores[this.listKey()]?.issues ?? []; }
+  issues() {
+    const all = this.stores[this.listKey()]?.issues ?? [], project = this.isLinear() && this.linearProject();
+    return project ? all.filter((i) => i.project?.id === project.id) : all;
+  }
 
   // The dialog gets the issue in full when the list has it, so it shows at once.
   open(number) {
@@ -443,6 +456,8 @@ export default class Issues extends View {
       if (!this.linearWorkspace) return this.linearError ? message("Couldn't reach Linear", error, "Try again") : message("Connecting to Linear…", "");
       if (!team || this.choosing === "team") return panel.child(header).child(this.options("Show issues from team",
         this.linearWorkspace.teams.map((x) => ({ id: x.id, hint: x.key, name: x.name })), team?.id, (id, cx) => this.remember("linearTeams", id, cx), t));
+      if (this.choosing === "project") return panel.child(header).child(this.options("Show issues from project",
+        [{ id: null, name: "All projects" }, ...(this.teamProjects[team.id] ?? [])], this.linearProject()?.id ?? null, (id, cx) => this.setProject(id, cx), t));
     // Nothing to show until a terminal in a GitHub repo has had focus once.
     } else if (!this.repo) return message(this.syncing ? "Looking for a repository…" : "No repository yet",
       "Focus a terminal inside a GitHub repository and its issues show up here.");
@@ -450,7 +465,8 @@ export default class Issues extends View {
       .child(header)
       .child(v_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
         .when(linear, (e) => e.child(h_flex().gap(12).items_center()
-          .child(this.field("team", "Team", team?.name, t))))
+          .child(this.field("team", "Team", team?.name, t))
+          .child(this.field("project", "Project", this.linearProject()?.name ?? "All projects", t))))
         .child(h_flex().gap(6).items_center()
           .child(div().id("issues-filter").flex_1().min_w(0).h(28).px(9).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))

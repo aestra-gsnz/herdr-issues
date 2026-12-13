@@ -35,7 +35,7 @@ export async function gql(query, variables = {}) {
 // started as open, so the panel's Open and Closed work as they do for GitHub.
 const CLOSED = ["completed", "canceled"];
 const FIELDS = `id identifier number title url createdAt updatedAt
-  state { name type color } assignee { id displayName } comments(first: 25) { nodes { id } }`;
+  state { name type color } assignee { id displayName } project { id name } comments(first: 25) { nodes { id } }`;
 
 // The shape the panel sorts and filters, as gh gives GitHub's, plus the
 // identifier (ENG-12) and the status's name, type and color.
@@ -43,7 +43,7 @@ function normalize(i) {
   return {
     id: i.id, identifier: i.identifier, number: i.number, title: i.title, url: i.url, createdAt: i.createdAt, updatedAt: i.updatedAt,
     state: CLOSED.includes(i.state.type) ? "CLOSED" : "OPEN", status: i.state,
-    assignees: i.assignee ? [{ id: i.assignee.id, login: i.assignee.displayName }] : [],
+    assignees: i.assignee ? [{ id: i.assignee.id, login: i.assignee.displayName }] : [], project: i.project,
     comments: i.comments.nodes,
   };
 }
@@ -52,6 +52,12 @@ function normalize(i) {
 export async function workspace() {
   const d = await gql(`{ viewer { id displayName } teams(first: 100) { nodes { id key name } } }`);
   return { me: d.viewer, teams: d.teams.nodes.sort((a, b) => a.name.localeCompare(b.name)) };
+}
+
+// A team's projects, for the Project field.
+export async function projects(teamId) {
+  const d = await gql(`query($id: String!) { team(id: $id) { projects(first: 100) { nodes { id name } } } }`, { id: teamId });
+  return d.team.projects.nodes.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 async function list(filter, limit) {
