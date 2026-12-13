@@ -1,21 +1,47 @@
 import * as fs from "fs/promises";
-import { appHome } from "herdr";
+import { appHome, exec } from "herdr";
 
 // Linear, through its GraphQL API: the data side of the panel's Linear source.
 // The personal API key is read from data/issues/linear-key (create one in
 // Linear under Settings → Security & access) and sent only to Linear.
+// Instead, data/issues/linear.json can name a command that prints it, such as
+// { "keyCommand": ["op", "read", "op://Private/Linear/credential"] }: the key
+// then stays in a password manager and in memory, never in a file.
 
 export const KEY_FILE = () => `${appHome()}/data/issues/linear-key`;
 
-// There's no usable key: the panel says how to add one and waits.
-export class KeyError extends Error {}
+// There's no usable key: the panel says how to add one and waits. `command`
+// says it came from the key command, so the panel shows why that failed.
+export class KeyError extends Error {
+  constructor(message, command = false) { super(message); this.command = command; }
+}
 
+export async function keyCommand() {
+  const config = JSON.parse(await fs.readFile(`${appHome()}/data/issues/linear.json`, "utf8").catch(() => "{}"));
+  return Array.isArray(config.keyCommand) && config.keyCommand.length ? config.keyCommand.map(String) : null;
+}
+
+// Read once a session, and shared while it's being read, so a password
+// manager asks once.
 let key = null;
 
-async function apiKey() {
-  key ??= (await fs.readFile(KEY_FILE(), "utf8").catch(() => "")).trim() || null;
-  if (!key) throw new KeyError(`No Linear API key in ${KEY_FILE()}`);
+function apiKey() {
+  key ??= readKey().catch((e) => { key = null; throw e; });
   return key;
+}
+
+async function readKey() {
+  const command = await keyCommand();
+  if (command) {
+    // Long enough to approve a password manager's prompt.
+    const r = await exec(command[0], command.slice(1), { timeout: 120000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+    const got = r.code === 0 && r.stdout.trim().split("\n")[0];
+    if (!got) throw new KeyError(`${command.join(" ")} printed no key${r.stderr?.trim() ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`, true);
+    return got;
+  }
+  const got = (await fs.readFile(KEY_FILE(), "utf8").catch(() => "")).trim();
+  if (!got) throw new KeyError(`No Linear API key in ${KEY_FILE()}`);
+  return got;
 }
 
 export async function gql(query, variables = {}) {

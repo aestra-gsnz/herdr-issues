@@ -24,6 +24,13 @@ The panel can show a [Linear](https://linear.app) team's issues instead, next to
 - **In this terminal.** The team's identifiers (`ENG-12`) and Linear issue links on the focused terminal's screen are listed at the top, as `#123` is for GitHub.
 - **Issue view.** A Linear issue opens in the same dialog as GitHub's: its description and comments (replies indented), and a sidebar with status, assignee, priority, labels, project, cycle and links such as pull requests. Screenshots uploaded to Linear show as on GitHub. Identifiers in its text are links that open in place, with Back. Comment (with preview), change the status, assign or unassign yourself and edit labels there; the panel's list follows.
 - **Setup.** Create a personal API key in Linear (Settings → Security & access → Personal API keys) and save it, on its own, in `~/.config/herdr-app/data/issues/linear-key`. Until there is one, the panel says how to add it.
+- **Or from a password manager.** To keep the key out of files, name a command that prints it in `~/.config/herdr-app/data/issues/linear.json`, and it's used instead of the key file. It runs once a session, so the password manager asks once:
+
+  ```json
+  { "keyCommand": ["op", "read", "op://Private/Linear/credential"] }
+  ```
+
+  That's the 1Password CLI; on a Mac, `["security", "find-generic-password", "-s", "linear", "-w"]` reads it from the Keychain.
 
 ## Install
 
@@ -63,7 +70,7 @@ The mod also works as a pane of its own: `herdr-app do pane.split --direction ri
 
 ## What it runs and stores
 
-The mod runs `gh` (on the machine of the space, for remote spaces) and `hc read` on the focused terminal to find issue numbers. It changes issues, on GitHub or Linear, only when you press a button in the issue view. Its cache lives in `~/.config/herdr-app/data/issues/`, next to the icons, GitHub avatars and issue images it saves there (Herdr doesn't load images from a symlinked mod folder). Images on github.com are fetched with your `gh` token, which only goes to github.com. For Linear it reads the API key from `data/issues/linear-key` and sends it only to `api.linear.app` and, for images, `uploads.linear.app`, and caches a team's issues there too.
+The mod runs `gh` (on the machine of the space, for remote spaces) and `hc read` on the focused terminal to find issue numbers. It changes issues, on GitHub or Linear, only when you press a button in the issue view. Its cache lives in `~/.config/herdr-app/data/issues/`, next to the icons, GitHub avatars and issue images it saves there (Herdr doesn't load images from a symlinked mod folder). Images on github.com are fetched with your `gh` token, which only goes to github.com. For Linear it reads the API key from `data/issues/linear-key` (or runs your `keyCommand`) and sends it only to `api.linear.app` and, for images, `uploads.linear.app`, and caches a team's issues there too.
 
 ## License
 

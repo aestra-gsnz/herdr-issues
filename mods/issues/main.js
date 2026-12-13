@@ -477,6 +477,7 @@ export default class Issues extends View {
       .when(Boolean(button), (e) => e.child(h_flex().id("issues-retry").mt(4).h(28).px(10).items_center().rounded(7).border_1().border_color(t.border)
         .text_size(12).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(retry).child(button))));
     if (linear) {
+      if (this.linearError?.command) return message("Couldn't read the Linear API key", error, "Try again");
       if (this.linearError instanceof KeyError) return message("Add a Linear API key",
         `Create a personal API key in Linear (Settings → Security & access) and save it in ${KEY_FILE()}.`, "Try again");
       if (!this.linearWorkspace) return this.linearError ? message("Couldn't reach Linear", error, "Try again") : message("Connecting to Linear…", "");
