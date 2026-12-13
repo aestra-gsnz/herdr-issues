@@ -7,7 +7,7 @@ import { gql } from "./linear.js";
 // One Linear issue in the issue dialog. It draws with the GitHub view's parts
 // (cards, buttons, markdown, pictures) and replaces what differs: the data, one
 // GraphQL query, the changes (comment, status, assignee, labels) and the
-// sidebar. Props { identifier, me }.
+// sidebar. Props { identifier, me, keys }, keys being the workspace's team keys.
 
 const DETAIL = `id identifier title url description createdAt priority priorityLabel
   creator { displayName avatarUrl } assignee { id displayName avatarUrl }
@@ -18,6 +18,7 @@ const DETAIL = `id identifier title url description createdAt priority priorityL
   attachments { nodes { title subtitle url } }
   comments(first: 100) { nodes { body createdAt parent { id } user { displayName avatarUrl } botActor { name avatarUrl } } }`;
 const PRIORITY = ["No priority", "Urgent", "High", "Medium", "Low"];
+const ISSUE_URL = /^https:\/\/linear\.app\/[^/]+\/issue\/([A-Z][A-Z0-9]*-\d+)/;
 const ORDER = { triage: 0, backlog: 1, unstarted: 2, started: 3, completed: 4, canceled: 5 };
 const LINK = "#4493f8";
 
@@ -30,9 +31,10 @@ const person = (user, bot) => {
 };
 
 export class LinearViewer extends Viewer {
-  constructor({ identifier, me }, overlay, cx) {
+  constructor({ identifier, me, keys }, overlay, cx) {
     // The base keys its cache and history by repo + number: the team key and the identifier.
     super({ repo: identifier.split("-")[0], number: identifier, on: null, data: null, me }, overlay, cx);
+    this.keys = keys ?? [];
   }
 
   load(cx) {
@@ -49,9 +51,24 @@ export class LinearViewer extends Viewer {
     });
   }
 
-  // GitHub's #123 isn't a reference here, and links open in the browser.
-  linkify(markdown) { return markdown; }
-  link(url) { if (/^https?:\/\//i.test(url)) openUrl(url); }
+  go(_team, identifier, cx) { super.go(identifier.split("-")[0], identifier, cx); }
+
+  // Links to Linear issues open here, with Back; other web links in the browser.
+  link(url, cx) {
+    const m = ISSUE_URL.exec(url);
+    if (m) this.go(null, m[1], cx); else if (/^https?:\/\//i.test(url)) openUrl(url);
+  }
+
+  // ENG-12 of the workspace's teams, outside code and existing links, becomes a
+  // link; GitHub's #123 isn't a reference here.
+  linkify(markdown) {
+    const keys = this.keys.length ? this.keys : [this.repo];
+    const base = this.issue?.url.replace(/\/issue\/.*$/, "");
+    if (!base) return markdown;
+    const pattern = new RegExp(`(^|[\\s(])((?:${keys.join("|")})-\\d+)\\b`, "g");
+    return markdown.split(/(```[\s\S]*?```|`[^`\n]*`|\[[^\]]*\]\([^)]*\))/).map((part, n) => n % 2 ? part
+      : part.replace(pattern, (_m, pre, ref) => `${pre}[${ref}](${base}/issue/${ref})`)).join("");
+  }
 
   // ---- changes: a mutation, then a reload, and the panel is told ----
 
