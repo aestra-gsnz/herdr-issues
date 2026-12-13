@@ -54,7 +54,20 @@ export async function workspace() {
   return { me: d.viewer, teams: d.teams.nodes.sort((a, b) => a.name.localeCompare(b.name)) };
 }
 
-// One issue in the list's shape, after a change in the dialog.
+// ENG-12 and linear.app/…/issue/ENG-12 of one team in a terminal's text,
+// as numbers: the lowest line on screen first, each line left to right.
+export function mentions(text, teamKey) {
+  const found = [], pattern = new RegExp(`(?:^|[^\\w-])${teamKey}-(\\d{1,6})(?!\\w)`, "g");
+  for (const line of text.split("\n").reverse()) {
+    for (const m of line.matchAll(pattern)) {
+      const n = Number(m[1]);
+      if (!found.includes(n)) found.push(n);
+    }
+  }
+  return found;
+}
+
+// One issue in the list's shape: after a change in the dialog, or one a terminal mentions.
 export async function issue(identifier) {
   const d = await gql(`query($id: String!) { issue(id: $id) { ${FIELDS} } }`, { id: identifier });
   return d.issue ? normalize(d.issue) : null;

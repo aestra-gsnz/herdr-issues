@@ -4,7 +4,7 @@ import { spaces, panes, focused, exec, hc, run, layout, theme, openOverlay, clos
 import * as fs from "fs/promises";
 import { Viewer, FIELDS, copyMenu } from "./viewer.js";
 import { LinearViewer } from "./linear-viewer.js";
-import { KeyError, KEY_FILE, workspace, projects, issue, openIssues, closedIssues, updatedSince } from "./linear.js";
+import { KeyError, KEY_FILE, workspace, projects, issue, mentions as linearMentions, openIssues, closedIssues, updatedSince } from "./linear.js";
 // A Linear cache older than this, without the issues' projects, starts with a full fetch.
 const LINEAR_VERSION = 3;
 import { icons, icon } from "./icons.js";
@@ -74,7 +74,7 @@ function remembered(key) {
 function upsert(store, issues) {
   const changed = new Set(issues.map((i) => i.number));
   store.issues = [...store.issues.filter((i) => !changed.has(i.number)), ...issues];
-  for (const i of issues) store.known[i.number] = { number: i.number, title: i.title, state: i.state };
+  for (const i of issues) store.known[i.number] = { number: i.number, title: i.title, state: i.state, identifier: i.identifier, status: i.status };
 }
 
 async function save(repo, store) {
@@ -317,8 +317,9 @@ export default class Issues extends View {
   // The focused terminal's screen and recent history, for the issues it mentions.
   // A focused mod pane has no terminal: the last one stays.
   scan(cx) {
-    const terminal = (this.terminal = focused()?.terminal ?? this.terminal), repo = this.repo, store = this.stores[repo];
-    if (this.isLinear()) { if (this.mentioned.length) { this.mentioned = []; cx.notify(); } return; }
+    // In Linear, the team's identifiers (ENG-12) instead, kept by number like GitHub's.
+    const terminal = (this.terminal = focused()?.terminal ?? this.terminal), repo = this.listKey(), store = this.stores[repo];
+    const team = this.isLinear() ? this.linearTeam() : null;
     if (this.scanning || !terminal || !store) return;
     // A remote terminal (machine/t1) isn't read: reading it every few seconds, and the
     // gh lookups that follow, made typing in it lag.
@@ -330,14 +331,19 @@ export default class Issues extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await hc(["read", terminal, "--lines", "300"]);
-        if (r.code !== 0 || repo !== this.repo) return;
-        const numbers = mentions(r.stdout, repo).filter((n) => store.known[n] !== null);
+        if (r.code !== 0 || repo !== this.listKey()) return;
+        const numbers = (team ? linearMentions(r.stdout, team.key) : mentions(r.stdout, repo)).filter((n) => store.known[n] !== null);
         for (const n of numbers.slice(0, MENTIONS)) {
           if (n in store.known) continue;
+          if (team) {
+            const i = await issue(`${team.key}-${n}`).catch(() => null);
+            store.known[n] = i && { number: i.number, title: i.title, state: i.state, identifier: i.identifier, status: i.status };
+            continue;
+          }
           const v = await exec("gh", ["issue", "view", String(n), "-R", repo, "--json", "number,title,state"], { on: this.repoOn ?? null });
           store.known[n] = v.code === 0 ? JSON.parse(v.stdout) : null;
         }
-        if (repo !== this.repo) return;
+        if (repo !== this.listKey()) return;
         const mentioned = numbers.map((n) => store.known[n]).filter(Boolean).slice(0, MENTIONS);
         if (JSON.stringify(mentioned) !== JSON.stringify(this.mentioned)) { this.mentioned = mentioned; cx.notify(); }
       } catch { /* the terminal closed, or gh is missing: try again next time */ }
@@ -353,8 +359,8 @@ export default class Issues extends View {
   // The dialog gets the issue in full when the list has it, so it shows at once.
   open(number) {
     if (this.isLinear()) {
-      const i = this.issues().find((x) => x.number === number);
-      if (i) openOverlay({ mod: "issues", kind: "dialog", width: 0.86, height: 0.9, props: { linear: { identifier: i.identifier, me: this.linearWorkspace?.me } } });
+      const identifier = `${this.linearTeam()?.key}-${number}`;
+      openOverlay({ mod: "issues", kind: "dialog", width: 0.86, height: 0.9, props: { linear: { identifier, me: this.linearWorkspace?.me, keys: this.linearWorkspace?.teams.map((x) => x.key) } } });
       return;
     }
     const data = this.issues().find((i) => i.number === number) ?? null;
