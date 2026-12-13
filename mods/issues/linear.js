@@ -1,0 +1,74 @@
+import * as fs from "fs/promises";
+import { appHome } from "herdr";
+
+// Linear, through its GraphQL API: the data side of the panel's Linear source.
+// The personal API key is read from data/issues/linear-key (create one in
+// Linear under Settings → Security & access) and sent only to Linear.
+
+export const KEY_FILE = () => `${appHome()}/data/issues/linear-key`;
+
+// There's no usable key: the panel says how to add one and waits.
+export class KeyError extends Error {}
+
+let key = null;
+
+async function apiKey() {
+  key ??= (await fs.readFile(KEY_FILE(), "utf8").catch(() => "")).trim() || null;
+  if (!key) throw new KeyError(`No Linear API key in ${KEY_FILE()}`);
+  return key;
+}
+
+export async function gql(query, variables = {}) {
+  const r = await fetch("https://api.linear.app/graphql", {
+    method: "POST",
+    headers: { Authorization: await apiKey(), "Content-Type": "application/json" },
+    body: JSON.stringify({ query, variables }),
+  });
+  if (r.status === 401) { key = null; throw new KeyError("Linear refused the API key"); }
+  const j = JSON.parse(await r.text());
+  if (j.errors?.length) throw new Error(j.errors.map((e) => e.message).join("; "));
+  if (!r.ok) throw new Error(`Linear answered ${r.status}`);
+  return j.data;
+}
+
+// Completed and canceled count as closed; triage, backlog, unstarted and
+// started as open, so the panel's Open and Closed work as they do for GitHub.
+const CLOSED = ["completed", "canceled"];
+const FIELDS = `id identifier number title url createdAt updatedAt
+  state { name type color } assignee { id displayName } comments(first: 25) { nodes { id } }`;
+
+// The shape the panel sorts and filters, as gh gives GitHub's, plus the
+// identifier (ENG-12) and the status's name, type and color.
+function normalize(i) {
+  return {
+    id: i.id, identifier: i.identifier, number: i.number, title: i.title, url: i.url, createdAt: i.createdAt, updatedAt: i.updatedAt,
+    state: CLOSED.includes(i.state.type) ? "CLOSED" : "OPEN", status: i.state,
+    assignees: i.assignee ? [{ id: i.assignee.id, login: i.assignee.displayName }] : [],
+    comments: i.comments.nodes,
+  };
+}
+
+// Who is asking, and the workspace's teams: a team plays the part of a repository.
+export async function workspace() {
+  const d = await gql(`{ viewer { id displayName } teams(first: 100) { nodes { id key name } } }`);
+  return { me: d.viewer, teams: d.teams.nodes.sort((a, b) => a.name.localeCompare(b.name)) };
+}
+
+async function list(filter, limit) {
+  const out = [];
+  let after = null;
+  while (out.length < limit) {
+    const { issues } = await gql(`query($filter: IssueFilter, $first: Int, $after: String) {
+      issues(filter: $filter, first: $first, after: $after, orderBy: updatedAt) { nodes { ${FIELDS} } pageInfo { hasNextPage endCursor } } }`,
+      { filter, first: Math.min(100, limit - out.length), after });
+    out.push(...issues.nodes);
+    if (!issues.pageInfo.hasNextPage) break;
+    after = issues.pageInfo.endCursor;
+  }
+  return out.map(normalize);
+}
+
+const team = (id) => ({ team: { id: { eq: id } } });
+export const openIssues = (teamId, limit) => list({ ...team(teamId), state: { type: { nin: CLOSED } } }, limit);
+export const closedIssues = (teamId, limit) => list({ ...team(teamId), state: { type: { in: CLOSED } } }, limit);
+export const updatedSince = (teamId, iso) => list({ ...team(teamId), updatedAt: { gte: iso } }, 200);

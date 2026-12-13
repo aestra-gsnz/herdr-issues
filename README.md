@@ -15,6 +15,13 @@ A GitHub issues panel for the [Herdr](https://herdr.dev) desktop app. It sits ne
 
 ![Issue view](issue.png)
 
+## Linear
+
+The panel can show a [Linear](https://linear.app) team's issues instead, next to GitHub's: a **GitHub | Linear** switch in its header picks the source, per space.
+
+- **Team.** Linear has no link to a repository, so each space picks a team in the labelled Team field. The list, filters and sort work as for GitHub; completed and canceled issues count as closed, and each row has a dot in its status's color.
+- **Setup.** Create a personal API key in Linear (Settings → Security & access → Personal API keys) and save it, on its own, in `~/.config/herdr-app/data/issues/linear-key`. Until there is one, the panel says how to add it.
+
 ## Install
 
 You need the [GitHub CLI](https://cli.github.com) (`gh`), logged in with `gh auth login`.
@@ -53,7 +60,7 @@ The mod also works as a pane of its own: `herdr-app do pane.split --direction ri
 
 ## What it runs and stores
 
-The mod runs `gh` (on the machine of the space, for remote spaces) and `hc read` on the focused terminal to find issue numbers. It changes issues only when you press a button in the issue view. Its cache lives in `~/.config/herdr-app/data/issues/`, next to the icons, GitHub avatars and issue images it saves there (Herdr doesn't load images from a symlinked mod folder). Images on github.com are fetched with your `gh` token, which only goes to github.com.
+The mod runs `gh` (on the machine of the space, for remote spaces) and `hc read` on the focused terminal to find issue numbers. It changes issues only when you press a button in the issue view. Its cache lives in `~/.config/herdr-app/data/issues/`, next to the icons, GitHub avatars and issue images it saves there (Herdr doesn't load images from a symlinked mod folder). Images on github.com are fetched with your `gh` token, which only goes to github.com. For Linear it reads the API key from `data/issues/linear-key` and sends it only to `api.linear.app`, and caches a team's issues there too.
 
 ## License
 

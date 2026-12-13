@@ -96,9 +96,12 @@ function timeline(raw) {
 }
 
 // GitHub's Copy link, with the reference and number beside it: a popup of the panel's mod.
-export function copyMenu({ repo, number, title, url }, at) {
-  openOverlay({ mod: "issues", kind: "popup", width: 300, height: 222, ...(at ? { at } : {}),
-    props: { copyMenu: { url: url ?? `https://github.com/${repo}/issues/${number}`, ref: `${repo}#${number}`, number: `#${number}`, title: title ? `#${number} ${title}` : null } } });
+// A Linear issue has its identifier (ENG-12) instead of a repository and number.
+export function copyMenu({ repo, number, title, url, identifier }, at) {
+  const menu = identifier
+    ? { url, ref: null, number: identifier, title: title ? `${identifier} ${title}` : null }
+    : { url: url ?? `https://github.com/${repo}/issues/${number}`, ref: `${repo}#${number}`, number: `#${number}`, title: title ? `#${number} ${title}` : null };
+  openOverlay({ mod: "issues", kind: "popup", width: 300, height: menu.ref ? 222 : 170, ...(at ? { at } : {}), props: { copyMenu: menu } });
 }
 
 // A label as GitHub tints it: its color faint behind, its color as text unless too dark to read.
