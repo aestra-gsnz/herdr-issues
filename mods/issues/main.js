@@ -2,7 +2,8 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, hc, run, layout, theme, openOverlay, closeOverlay, notify, props, appHome, shared, setShared } from "herdr";
 import * as fs from "fs/promises";
-import { Viewer, FIELDS, copyMenu } from "./viewer.js";
+import { Viewer, FIELDS, copyMenu, openUrl } from "./viewer.js";
+import { KeyError, KEY_FILE, workspace, openIssues, closedIssues, updatedSince } from "./linear.js";
 import { icons, icon } from "./icons.js";
 
 // Where the focused pane is, as the Changes panel finds it. A focused mod pane
@@ -22,7 +23,7 @@ const RESYNC = 6 * 3600 * 1000;   // a full fetch now and then catches what sear
 const MENTIONS = 8;
 const VERSION = 2;                // a cache from another version starts with a full fetch
 const folder = () => `${appHome()}/data/issues`;
-const file = (repo) => `${folder()}/repo-${repo.replace("/", "__")}.json`;
+const file = (repo) => `${folder()}/repo-${repo.replace(/[/:]/g, "__")}.json`;
 
 // GitHub's own sort orders.
 const SORTS = {
@@ -97,6 +98,8 @@ export default class Issues extends View {
     // Per repo: its open and recently closed issues in full, what other numbers are, and when they were synced.
     this.stores = {}; this.repos = remembered("repos"); this.logins = remembered("logins");
     this.spaceRepos = remembered("spaces"); this.repo = null;
+    // Per space: the source (GitHub or Linear) and the Linear team; the workspace once fetched.
+    this.sources = remembered("sources"); this.linearTeams = remembered("linearTeams"); this.linearWorkspace = null;
     this.query = ""; this.state = "OPEN"; this.mine = false; this.mentioned = []; this.changedAt = shared("issues.changed")?.at;
     this.input = InputState.new({ placeholder: "Filter issues" });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); cx.notify(); });
@@ -194,7 +197,56 @@ export default class Issues extends View {
     return null;
   }
 
+  // ---- Linear: a team per space plays the part of the repository ----
+
+  isLinear() { return this.sources[focused()?.space] === "linear"; }
+  linearTeam() { return this.linearWorkspace?.teams.find((t) => t.id === this.linearTeams[focused()?.space]) ?? null; }
+  // What the list shows: a repository, or linear:KEY for a team.
+  listKey() { return this.isLinear() ? (this.linearTeam() && `linear:${this.linearTeam().key}`) : this.repo; }
+
+  remember(name, value, cx) {
+    const space = focused()?.space;
+    if (!space) return;
+    this[name][space] = value; localStorage.setItem(name, JSON.stringify(this[name]));
+    this.choosing = null; this.refresh(cx); cx.notify();
+  }
+
+  // As pull does for a repository: everything open and the latest closed now and
+  // then, otherwise only what changed since the last sync.
+  async pullLinear(team, store) {
+    const started = Date.now(), full = store.version !== VERSION || started - store.full > RESYNC;
+    let got;
+    if (full) {
+      got = [...await openIssues(team.id, FULL), ...await closedIssues(team.id, CLOSED)];
+      store.issues = []; store.full = started; store.version = VERSION;
+    } else got = await updatedSince(team.id, new Date(store.synced - 120000).toISOString());
+    upsert(store, got);
+    store.synced = started;
+    await save(`linear:${team.key}`, store);
+    return full || got.length > 0;
+  }
+
+  refreshLinear(cx) {
+    this.ctx = this.context();
+    // Without a key, wait for Try again instead of asking on every sync.
+    if (this.linearError instanceof KeyError || this.syncing) return;
+    this.syncing = true;
+    cx.spawn(async (cx) => {
+      try {
+        this.linearWorkspace ??= await workspace();
+        const team = this.linearTeam();
+        if (!team) return;
+        const store = await this.store(`linear:${team.key}`);
+        cx.notify();
+        await this.pullLinear(team, store);
+        this.linearError = null;
+      } catch (e) { this.linearError = e; }
+      finally { this.syncing = false; cx.notify(); }
+    });
+  }
+
   refresh(cx) {
+    if (this.isLinear()) return this.refreshLinear(cx);
     const { cwd, on } = this.where(), context = this.context(), space = focused()?.space;
     if (context !== this.ctx) {
       // A folder seen before shows its repo's cached issues at once.
@@ -240,6 +292,7 @@ export default class Issues extends View {
   // A focused mod pane has no terminal: the last one stays.
   scan(cx) {
     const terminal = (this.terminal = focused()?.terminal ?? this.terminal), repo = this.repo, store = this.stores[repo];
+    if (this.isLinear()) { if (this.mentioned.length) { this.mentioned = []; cx.notify(); } return; }
     if (this.scanning || !terminal || !store) return;
     // A remote terminal (machine/t1) isn't read: reading it every few seconds, and the
     // gh lookups that follow, made typing in it lag.
@@ -266,10 +319,11 @@ export default class Issues extends View {
     });
   }
 
-  issues() { return this.stores[this.repo]?.issues ?? []; }
+  issues() { return this.stores[this.listKey()]?.issues ?? []; }
 
   // The dialog gets the issue in full when the list has it, so it shows at once.
   open(number) {
+    if (this.isLinear()) { const i = this.issues().find((x) => x.number === number); if (i) openUrl(i.url); return; }
     const data = this.issues().find((i) => i.number === number) ?? null;
     openOverlay({ mod: "issues", kind: "dialog", width: 0.86, height: 0.9, props: { issue: { repo: this.repo, number, on: this.repoOn ?? null, data, me: this.me } } });
   }
@@ -277,7 +331,7 @@ export default class Issues extends View {
   shown() {
     const q = this.query.trim().toLowerCase();
     return this.issues().filter((i) => i.state === this.state
-      && (!this.mine || i.assignees.some((a) => a.login === this.me))
+      && (!this.mine || i.assignees.some((a) => (a.id ? a.id === this.linearWorkspace?.me.id : a.login === this.me)))
       && (!q || `#${i.number} ${i.title}`.toLowerCase().includes(q))).sort(SORTS[sort()].by);
   }
 
@@ -285,13 +339,36 @@ export default class Issues extends View {
     const closed = i.state && i.state !== "OPEN";
     return h_flex().id(`${where}-${i.number}`).flex_none().px(10).py(6).gap(8).items_start().rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click(() => this.open(i.number))
-      .on_mouse_down("right", () => copyMenu({ repo: this.repo, number: i.number, title: i.title, url: i.url }, "pointer"))
-      .child(div().flex_none().w(40).text_color(closed ? t.ansi5 : t.dim).child(`#${i.number}`))
+      .on_mouse_down("right", () => copyMenu({ repo: this.repo, number: i.number, title: i.title, url: i.url, identifier: i.identifier }, "pointer"))
+      // Linear's status mark: hollow until work starts, filled once it has.
+      .when(Boolean(i.status), (e) => e.child(div().mt(4).size(9).flex_none().rounded(5).border_1().border_color(i.status.color)
+        .when(!["triage", "backlog", "unstarted"].includes(i.status.type), (d) => d.bg(i.status.color))))
+      .child(div().flex_none().w(i.identifier ? 70 : 40).text_color(closed ? t.ansi5 : t.dim).child(i.identifier ?? `#${i.number}`))
       .child(div().flex_1().min_w(0).text_color(closed && where !== "issue" ? t.muted : t.foreground).child(i.title));
   }
 
   heading(label, t) {
     return div().flex_none().px(10).pt(8).pb(4).text_size(11).font_semibold().text_color(t.dim).child(label);
+  }
+
+  // A labelled field (Team: Engineering ▾) that opens its options in place of the list.
+  field(name, label, value, t) {
+    return h_flex().gap(6).min_w(0).items_center().text_size(12)
+      .child(div().flex_none().text_color(t.dim).child(label))
+      .child(h_flex().id(`issues-${name}`).min_w(0).h(26).px(8).gap(4).items_center().rounded(7).border_1().border_color(t.border).text_color(t.muted)
+        .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { this.choosing = this.choosing === name ? null : name; cx.notify(); })
+        .child(div().min_w(0).truncate().child(value ?? "")).child(div().flex_none().text_size(9).child("▼")));
+  }
+
+  // A list to pick one option from, the current one ticked.
+  options(title, items, current, pick, t) {
+    return v_flex().id("issues-options").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
+      .child(this.heading(title, t))
+      .children(items.map((x) => h_flex().id(`option-${x.id ?? "none"}`).flex_none().px(10).py(7).gap(10).rounded(7).cursor_pointer()
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => pick(x.id, cx))
+        .child(div().w(54).flex_none().text_color(t.dim).child(x.hint ?? "")).child(div().flex_1().min_w(0).truncate().child(x.name))
+        .child(div().text_color(t.accent).child(x.id === current ? "✓" : ""))));
   }
 
   segment(id, label, on, t, onClick) {
@@ -332,30 +409,48 @@ export default class Issues extends View {
     const changed = shared("issues.changed");
     if (changed?.at && changed.at !== this.changedAt) { this.changedAt = changed.at; this.changed(changed, cx); }
 
-    const all = this.issues(), list = this.shown(), cached = Boolean(this.stores[this.repo]?.synced);
+    const linear = this.isLinear(), team = linear ? this.linearTeam() : null;
+    const error = linear ? this.linearError && String(this.linearError.message ?? this.linearError) : this.error;
+    const all = this.issues(), list = this.shown(), cached = Boolean(this.stores[this.listKey()]?.synced);
     const open = all.filter((i) => i.state === "OPEN").length, closed = all.length - open;
-    const empty = this.error || (!cached ? "Loading issues…"
+    const empty = error || (!cached ? "Loading issues…"
       : this.query.trim() ? "No issues match"
       : this.mine ? `No ${this.state === "OPEN" ? "open" : "closed"} issues assigned to you`
       : `No ${this.state === "OPEN" ? "open" : "closed"} issues`);
     const panel = v_flex().id("issues").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13);
-    // Nothing to show until a terminal in a GitHub repo has had focus once.
-    if (!this.repo) return panel.child(v_flex().flex_1().items_center().justify_center().gap(10).px(36)
+    const retry = (_e, cx) => { this.linearError = null; this.refresh(cx); cx.notify(); };
+    const header = h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(div().size(14).flex_none().when(this.icons, (e) => e.child(svg(icon("issue")).size(14).text_color(t.ansi2))))
+      .child(h_flex().flex_none().p(2).gap(2).rounded(8).border_1().border_color(t.border)
+        .child(this.segment("source-github", "GitHub", !linear, t, (_e, cx) => this.remember("sources", "github", cx)))
+        .child(this.segment("source-linear", "Linear", linear, t, (_e, cx) => this.remember("sources", "linear", cx))))
+      .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).text_right().truncate().child(linear ? "" : this.repo ?? ""))
+      .child(h_flex().id("issues-refresh").h(26).px(8).gap(5).flex_none().items_center().rounded(7).border_1().border_color(t.border).text_size(12).text_color(t.muted)
+        .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(retry)
+        .child(this.syncing
+          ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
+          : div().size(12).when(this.icons, (e) => e.child(svg(icon("refresh")).size(12))))
+        .child(this.syncing ? "Syncing" : "Refresh"));
+    const message = (title, body, button = null) => panel.child(header).child(v_flex().flex_1().items_center().justify_center().gap(10).px(36)
       .child(div().size(28).when(this.icons, (e) => e.child(svg(icon("issue")).size(28).text_color(t.dim))))
-      .child(div().font_semibold().text_color(t.muted).child(this.syncing ? "Looking for a repository…" : "No repository yet"))
-      .child(div().text_size(12).text_color(t.dim).text_center().child("Focus a terminal inside a GitHub repository and its issues show up here.")));
+      .child(div().font_semibold().text_color(t.muted).text_center().child(title))
+      .child(div().text_size(12).text_color(t.dim).text_center().child(body))
+      .when(Boolean(button), (e) => e.child(h_flex().id("issues-retry").mt(4).h(28).px(10).items_center().rounded(7).border_1().border_color(t.border)
+        .text_size(12).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(retry).child(button))));
+    if (linear) {
+      if (this.linearError instanceof KeyError) return message("Add a Linear API key",
+        `Create a personal API key in Linear (Settings → Security & access) and save it in ${KEY_FILE()}.`, "Try again");
+      if (!this.linearWorkspace) return this.linearError ? message("Couldn't reach Linear", error, "Try again") : message("Connecting to Linear…", "");
+      if (!team || this.choosing === "team") return panel.child(header).child(this.options("Show issues from team",
+        this.linearWorkspace.teams.map((x) => ({ id: x.id, hint: x.key, name: x.name })), team?.id, (id, cx) => this.remember("linearTeams", id, cx), t));
+    // Nothing to show until a terminal in a GitHub repo has had focus once.
+    } else if (!this.repo) return message(this.syncing ? "Looking for a repository…" : "No repository yet",
+      "Focus a terminal inside a GitHub repository and its issues show up here.");
     return panel
-      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().size(14).flex_none().when(this.icons, (e) => e.child(svg(icon("issue")).size(14).text_color(t.ansi2))))
-        .child(div().font_semibold().child("Issues"))
-        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).text_right().truncate().child(this.repo ?? ""))
-        .child(h_flex().id("issues-refresh").h(26).px(8).gap(5).flex_none().items_center().rounded(7).border_1().border_color(t.border).text_size(12).text_color(t.muted)
-          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { this.refresh(cx); cx.notify(); })
-          .child(this.syncing
-            ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
-            : div().size(12).when(this.icons, (e) => e.child(svg(icon("refresh")).size(12))))
-          .child(this.syncing ? "Syncing" : "Refresh")))
+      .child(header)
       .child(v_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
+        .when(linear, (e) => e.child(h_flex().gap(12).items_center()
+          .child(this.field("team", "Team", team?.name, t))))
         .child(h_flex().gap(6).items_center()
           .child(div().id("issues-filter").flex_1().min_w(0).h(28).px(9).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
@@ -372,11 +467,11 @@ export default class Issues extends View {
             .child(this.segment("filter-all", "All", !this.mine, t, (_e, cx) => { this.mine = false; cx.notify(); }))
             .child(this.segment("filter-mine", "Mine", this.mine, t, (_e, cx) => { this.mine = true; cx.notify(); })))))
       .child(v_flex().id("issues-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
-        .when(Boolean(this.error) && list.length > 0, (e) => e.child(div().px(10).py(4).text_size(11).text_color(t.ansi1).child(this.error)))
+        .when(Boolean(error) && list.length > 0, (e) => e.child(div().px(10).py(4).text_size(11).text_color(t.ansi1).child(error)))
         .when(this.mentioned.length > 0, (e) => e.child(this.heading("In this terminal", t))
           .children(this.mentioned.map((i) => this.row(i, t, "mentioned")))
           .child(this.heading(`${this.state === "OPEN" ? "Open" : "Closed"} issues${this.mine ? " assigned to you" : ""}`, t)))
         .children(list.map((i) => this.row(i, t)))
-        .when(!list.length, (e) => e.child(div().px(16).py(28).text_size(12).text_center().text_color(this.error ? t.ansi1 : t.dim).child(empty))));
+        .when(!list.length, (e) => e.child(div().px(16).py(28).text_size(12).text_center().text_color(error ? t.ansi1 : t.dim).child(empty))));
   }
 }
