@@ -1,5 +1,6 @@
 import * as fs from "fs/promises";
 import { appHome, exec, window } from "herdr";
+import { KEY_FILE } from "./linear.js";
 
 // Windows has no sh on PATH; Git for Windows ships one, with sed and curl.
 const SH = () => (window()?.platform === "windows" ? "C:/Program Files/Git/bin/sh.exe" : "sh");
@@ -76,10 +77,13 @@ export function loadPicture(url) {
         await fs.mkdir(`${appHome()}/data/issues/images`, { recursive: true });
         // Attachments of private repositories need the gh token. It goes only to
         // github.com, through stdin so it's never on a command line, and curl
-        // drops it when GitHub redirects to its storage host.
+        // drops it when GitHub redirects to its storage host. Linear's uploads
+        // need its API key the same way: piped from the key file, to Linear only.
         const r = await exec(SH(), ["-c", /^https:\/\/github\.com\//.test(url)
           ? 'gh auth token | sed "s/^/Authorization: token /" | curl -sfL --max-time 30 -H @- -o "$1" "$2" || { rm -f "$1"; exit 1; }'
-          : 'curl -sfL --max-time 30 -o "$1" "$2" || { rm -f "$1"; exit 1; }', "sh", file, url]);
+          : /^https:\/\/uploads\.linear\.app\//.test(url)
+          ? 'head -n 1 "$3" | sed "s/^/Authorization: /" | curl -sfL --max-time 30 -H @- -o "$1" "$2" || { rm -f "$1"; exit 1; }'
+          : 'curl -sfL --max-time 30 -o "$1" "$2" || { rm -f "$1"; exit 1; }', "sh", file, url, KEY_FILE()]);
         if (r.code !== 0) throw new Error("download failed");
       }
       const size = dimensions(await fs.readFile(file));
