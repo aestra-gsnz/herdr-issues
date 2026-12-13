@@ -3,6 +3,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, hc, run, layout, theme, openOverlay, closeOverlay, notify, props, appHome, shared, setShared } from "herdr";
 import * as fs from "fs/promises";
 import { Viewer, FIELDS, copyMenu } from "./viewer.js";
+import { LinearViewer, KeyError, whoami, openIssues, closedIssues, changedSince, oneIssue, linearMentions } from "./linear.js";
 import { icons, icon } from "./icons.js";
 
 // Where the focused pane is, as the Changes panel finds it. A focused mod pane
@@ -22,7 +23,7 @@ const RESYNC = 6 * 3600 * 1000;   // a full fetch now and then catches what sear
 const MENTIONS = 8;
 const VERSION = 2;                // a cache from another version starts with a full fetch
 const folder = () => `${appHome()}/data/issues`;
-const file = (repo) => `${folder()}/repo-${repo.replace("/", "__")}.json`;
+const file = (repo) => `${folder()}/repo-${repo.replace(/[/:]/g, "__")}.json`;
 
 // GitHub's own sort orders.
 const SORTS = {
@@ -70,7 +71,7 @@ function remembered(key) {
 function upsert(store, issues) {
   const changed = new Set(issues.map((i) => i.number));
   store.issues = [...store.issues.filter((i) => !changed.has(i.number)), ...issues];
-  for (const i of issues) store.known[i.number] = { number: i.number, title: i.title, state: i.state };
+  for (const i of issues) store.known[i.number] = { number: i.number, title: i.title, state: i.state, ...(i.identifier ? { identifier: i.identifier } : {}) };
 }
 
 async function save(repo, store) {
@@ -82,8 +83,9 @@ async function save(repo, store) {
 // { button: true }); or one issue, the sort menu or the copy menu, as an overlay of the panel.
 export default class Issues extends View {
   init(_props, cx) {
-    const { issue, overlay, sortMenu, copyMenu: copying, button } = props() ?? {};
+    const { issue, linear, overlay, sortMenu, copyMenu: copying, button } = props() ?? {};
     if (issue) { this.viewer = new Viewer(issue, overlay, cx); return; }
+    if (linear) { this.viewer = new LinearViewer(linear, overlay, cx); return; }
     if (sortMenu) { this.menu = overlay; return; }
     if (copying) { this.copying = { ...copying, overlay }; return; }
     if (button) {
@@ -97,6 +99,8 @@ export default class Issues extends View {
     // Per repo: its open and recently closed issues in full, what other numbers are, and when they were synced.
     this.stores = {}; this.repos = remembered("repos"); this.logins = remembered("logins");
     this.spaceRepos = remembered("spaces"); this.repo = null;
+    // Per space: GitHub or Linear, and which Linear team. this.lin is the Linear viewer and teams.
+    this.sources = remembered("sources"); this.teams = remembered("linearTeams"); this.lin = null; this.linError = null;
     this.query = ""; this.state = "OPEN"; this.mine = false; this.mentioned = []; this.changedAt = shared("issues.changed")?.at;
     this.input = InputState.new({ placeholder: "Filter issues" });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); cx.notify(); });
@@ -110,15 +114,16 @@ export default class Issues extends View {
 
   toolbar(t) {
     const root = layout(), panel = find(root, "panel"), on = panel && !panel.hidden && find(root, "panel-body")?.active === "issues";
-    return h_flex().size_full().pr(10).items_center().justify_end().bg(t.chrome).border_b(1).border_color(t.border)
-      .child(h_flex().id("panel-issues").h(26).px(8).gap(5).flex_none().items_center().rounded(6)
-        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
+    // Drawn like the tab bar's own Files and Changes buttons, in its 35px tab strip.
+    return v_flex().size_full().justify_end().pr(8).child(h_flex().h(35).items_center()
+      .child(h_flex().id("panel-issues").h(28).px(9).gap(6).flex_none().items_center().rounded(7)
+        .text_size(12.5).when(on, (e) => e.bg(t.selected)).text_color(on ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click(() => {
           if (on) run("layout.hide", { id: "panel" });
           else { run("layout.select", { stack: "panel-body", child: "issues" }); run("layout.show", { id: "panel" }); }
         })
-        .child(div().size(14).when(this.icons, (e) => e.child(svg(icon("issue")).size(14)))).child("Issues"));
+        .child(div().size(14).when(this.icons, (e) => e.child(svg(icon("issue")).size(14)))).child("Issues")));
   }
 
   where() { return (this.last = location(this.last)); }
@@ -194,7 +199,64 @@ export default class Issues extends View {
     return null;
   }
 
+  source() { return this.sources[focused()?.space] === "linear" ? "linear" : "github"; }
+  linear() { return this.source() === "linear"; }
+  team() { const id = this.teams[focused()?.space]; return this.lin?.teams.find((t) => t.id === id) ?? null; }
+  // The cache key of what the list shows: the GitHub repo, or linear:TEAMKEY.
+  key() { if (!this.linear()) return this.repo; const t = this.team(); return t ? `linear:${t.key}` : null; }
+
+  setSource(source, cx) {
+    const space = focused()?.space;
+    if (!space) return;
+    this.sources[space] = source; localStorage.setItem("sources", JSON.stringify(this.sources));
+    this.mentioned = []; this.pickingTeam = false; this.refresh(cx); cx.notify();
+  }
+
+  setTeam(team, cx) {
+    const space = focused()?.space;
+    if (!space) return;
+    this.teams[space] = team.id; localStorage.setItem("linearTeams", JSON.stringify(this.teams));
+    this.mentioned = []; this.pickingTeam = false; this.refresh(cx); cx.notify();
+  }
+
+  async pullLinear(team, store) {
+    const started = Date.now(), full = store.version !== VERSION || started - store.full > RESYNC;
+    let got;
+    if (full) {
+      got = [...await openIssues(team.id, FULL), ...await closedIssues(team.id, CLOSED)];
+      store.issues = []; store.full = started; store.version = VERSION;
+    } else got = await changedSince(team.id, new Date(store.synced - 120000).toISOString());
+    upsert(store, got);
+    store.synced = started;
+    await save(`linear:${team.key}`, store);
+    return full || got.length > 0;
+  }
+
+  // Linear: who you are and the workspace's teams once, then the space's team's issues.
+  refreshLinear(cx) {
+    if (this.syncing) { this.again = true; return; }
+    this.syncing = true;
+    cx.spawn(async (cx) => {
+      try {
+        if (!this.lin) { this.lin = await whoami(); cx.notify(); }
+        const team = this.team();
+        if (!team) return;
+        const store = await this.store(`linear:${team.key}`);
+        cx.notify();
+        if (await this.pullLinear(team, store)) cx.notify();
+        this.linError = null;
+      } catch (e) { this.linError = e; }
+      finally {
+        this.syncing = false; cx.notify();
+        if (this.again) { this.again = false; this.refresh(cx); }
+      }
+    });
+  }
+
   refresh(cx) {
+    // Another space, source or team: the terminal's mentions were of the list before.
+    if (this.key() !== this.shownKey) { this.shownKey = this.key(); this.mentioned = []; }
+    if (this.linear()) { this.ctx = this.context(); return this.refreshLinear(cx); }
     const { cwd, on } = this.where(), context = this.context(), space = focused()?.space;
     if (context !== this.ctx) {
       // A folder seen before shows its repo's cached issues at once.
@@ -224,7 +286,18 @@ export default class Issues extends View {
   }
 
   // The dialog changed an issue: fetch just that one, so the list shows it now.
-  changed({ repo, number, on }, cx) {
+  changed({ repo, number, on, linear, identifier }, cx) {
+    if (linear) {
+      const key = `linear:${identifier.split("-")[0]}`, store = this.stores[key];
+      if (store) cx.spawn(async (cx) => {
+        const i = await oneIssue(identifier).catch(() => null);
+        if (!i) return;
+        upsert(store, [i]);
+        await save(key, store).catch(() => null);
+        cx.notify();
+      });
+      return;
+    }
     const store = this.stores[repo];
     if (!store) return;
     cx.spawn(async (cx) => {
@@ -239,7 +312,8 @@ export default class Issues extends View {
   // The focused terminal's screen and recent history, for the issues it mentions.
   // A focused mod pane has no terminal: the last one stays.
   scan(cx) {
-    const terminal = (this.terminal = focused()?.terminal ?? this.terminal), repo = this.repo, store = this.stores[repo];
+    const terminal = (this.terminal = focused()?.terminal ?? this.terminal), repo = this.key(), store = this.stores[repo];
+    const team = this.linear() ? this.team() : null;
     if (this.scanning || !terminal || !store) return;
     // A remote terminal (machine/t1) isn't read: reading it every few seconds, and the
     // gh lookups that follow, made typing in it lag.
@@ -251,14 +325,19 @@ export default class Issues extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await hc(["read", terminal, "--lines", "300"]);
-        if (r.code !== 0 || repo !== this.repo) return;
-        const numbers = mentions(r.stdout, repo).filter((n) => store.known[n] !== null);
+        if (r.code !== 0 || repo !== this.key()) return;
+        const numbers = (team ? linearMentions(r.stdout, team.key) : mentions(r.stdout, repo)).filter((n) => store.known[n] !== null);
         for (const n of numbers.slice(0, MENTIONS)) {
           if (n in store.known) continue;
+          if (team) {
+            const i = await oneIssue(`${team.key}-${n}`);
+            store.known[n] = i ? { number: i.number, title: i.title, state: i.state, identifier: i.identifier } : null;
+            continue;
+          }
           const v = await exec("gh", ["issue", "view", String(n), "-R", repo, "--json", "number,title,state"], { on: this.repoOn ?? null });
           store.known[n] = v.code === 0 ? JSON.parse(v.stdout) : null;
         }
-        if (repo !== this.repo) return;
+        if (repo !== this.key()) return;
         const mentioned = numbers.map((n) => store.known[n]).filter(Boolean).slice(0, MENTIONS);
         if (JSON.stringify(mentioned) !== JSON.stringify(this.mentioned)) { this.mentioned = mentioned; cx.notify(); }
       } catch { /* the terminal closed, or gh is missing: try again next time */ }
@@ -266,18 +345,26 @@ export default class Issues extends View {
     });
   }
 
-  issues() { return this.stores[this.repo]?.issues ?? []; }
+  issues() { return this.stores[this.key()]?.issues ?? []; }
 
   // The dialog gets the issue in full when the list has it, so it shows at once.
   open(number) {
+    if (this.linear()) {
+      const i = this.issues().find((x) => x.number === number) ?? this.stores[this.key()]?.known[number];
+      openOverlay({ mod: "issues", kind: "dialog", width: 0.86, height: 0.9, props: { linear: {
+        identifier: i?.identifier ?? `${this.team().key}-${number}`, me: this.lin?.me, keys: this.lin?.teams.map((t) => t.key),
+        space: focused()?.space ?? null, folder: this.where()?.cwd ?? null } } });
+      return;
+    }
     const data = this.issues().find((i) => i.number === number) ?? null;
-    openOverlay({ mod: "issues", kind: "dialog", width: 0.86, height: 0.9, props: { issue: { repo: this.repo, number, on: this.repoOn ?? null, data, me: this.me } } });
+    openOverlay({ mod: "issues", kind: "dialog", width: 0.86, height: 0.9, props: { issue: { repo: this.repo, number, on: this.repoOn ?? null, data, me: this.me,
+      space: focused()?.space ?? null, folder: this.where()?.cwd ?? null } } });
   }
 
   shown() {
     const q = this.query.trim().toLowerCase();
     return this.issues().filter((i) => i.state === this.state
-      && (!this.mine || i.assignees.some((a) => a.login === this.me))
+      && (!this.mine || i.assignees.some((a) => this.linear() ? a.id === this.lin?.me.id : a.login === this.me))
       && (!q || `#${i.number} ${i.title}`.toLowerCase().includes(q))).sort(SORTS[sort()].by);
   }
 
@@ -285,8 +372,10 @@ export default class Issues extends View {
     const closed = i.state && i.state !== "OPEN";
     return h_flex().id(`${where}-${i.number}`).flex_none().px(10).py(6).gap(8).items_start().rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click(() => this.open(i.number))
-      .on_mouse_down("right", () => copyMenu({ repo: this.repo, number: i.number, title: i.title, url: i.url }, "pointer"))
-      .child(div().flex_none().w(40).text_color(closed ? t.ansi5 : t.dim).child(`#${i.number}`))
+      .on_mouse_down("right", () => copyMenu(i.identifier ? { identifier: i.identifier, title: i.title, url: i.url } : { repo: this.repo, number: i.number, title: i.title, url: i.url }, "pointer"))
+      .when(Boolean(i.stateColor), (e) => e.child(div().mt(4).size(9).flex_none().rounded(5).border_1().border_color(i.stateColor)
+        .when(i.stateType !== "backlog" && i.stateType !== "unstarted" && i.stateType !== "triage", (d) => d.bg(i.stateColor))))
+      .child(div().flex_none().w(i.identifier ? 70 : 40).text_color(closed ? t.ansi5 : t.dim).child(i.identifier ?? `#${i.number}`))
       .child(div().flex_1().min_w(0).text_color(closed && where !== "issue" ? t.muted : t.foreground).child(i.title));
   }
 
@@ -332,29 +421,56 @@ export default class Issues extends View {
     const changed = shared("issues.changed");
     if (changed?.at && changed.at !== this.changedAt) { this.changedAt = changed.at; this.changed(changed, cx); }
 
-    const all = this.issues(), list = this.shown(), cached = Boolean(this.stores[this.repo]?.synced);
+    const linear = this.linear(), team = linear ? this.team() : null, error = linear ? (this.linError ? String(this.linError.message ?? this.linError) : null) : this.error;
+    const all = this.issues(), list = this.shown(), cached = Boolean(this.stores[this.key()]?.synced);
     const open = all.filter((i) => i.state === "OPEN").length, closed = all.length - open;
-    const empty = this.error || (!cached ? "Loading issues…"
+    const empty = error || (!cached ? "Loading issues…"
       : this.query.trim() ? "No issues match"
       : this.mine ? `No ${this.state === "OPEN" ? "open" : "closed"} issues assigned to you`
       : `No ${this.state === "OPEN" ? "open" : "closed"} issues`);
     const panel = v_flex().id("issues").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13);
-    // Nothing to show until a terminal in a GitHub repo has had focus once.
-    if (!this.repo) return panel.child(v_flex().flex_1().items_center().justify_center().gap(10).px(36)
+    const where = linear
+      ? h_flex().id("issues-team").flex_1().min_w(0).justify_end().gap(3).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { if (this.lin) { this.pickingTeam = !this.pickingTeam; cx.notify(); } })
+        .child(div().min_w(0).truncate().child(team?.name ?? "Choose team")).when(Boolean(this.lin), (e) => e.child(div().text_size(8).child("▼")))
+      : div().flex_1().min_w(0).text_size(11).text_color(t.dim).text_right().truncate().child(this.repo ?? "");
+    const header = h_flex().h(42).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(div().size(14).flex_none().when(this.icons, (e) => e.child(svg(icon("issue")).size(14).text_color(t.ansi2))))
+      .child(h_flex().flex_none().p(2).gap(2).rounded(8).border_1().border_color(t.border)
+        .child(this.segment("source-github", "GitHub", !linear, t, (_e, cx) => this.setSource("github", cx)))
+        .child(this.segment("source-linear", "Linear", linear, t, (_e, cx) => this.setSource("linear", cx))))
+      .child(where)
+      .child(h_flex().id("issues-refresh").h(26).px(8).gap(5).flex_none().items_center().rounded(7).border_1().border_color(t.border).text_size(12).text_color(t.muted)
+        .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { this.linError = null; this.refresh(cx); cx.notify(); })
+        .child(this.syncing
+          ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
+          : div().size(12).when(this.icons, (e) => e.child(svg(icon("refresh")).size(12))))
+        .child(this.syncing ? "Syncing" : "Refresh"));
+    const message = (title, body, extra = null) => panel.child(header).child(v_flex().flex_1().items_center().justify_center().gap(10).px(32)
       .child(div().size(28).when(this.icons, (e) => e.child(svg(icon("issue")).size(28).text_color(t.dim))))
-      .child(div().font_semibold().text_color(t.muted).child(this.syncing ? "Looking for a repository…" : "No repository yet"))
-      .child(div().text_size(12).text_color(t.dim).text_center().child("Focus a terminal inside a GitHub repository and its issues show up here.")));
+      .child(div().font_semibold().text_color(t.muted).text_center().child(title))
+      .child(div().text_size(12).text_color(t.dim).text_center().child(body))
+      .when(Boolean(extra), (e) => e.child(extra)));
+    const retry = h_flex().id("linear-retry").mt(4).h(28).px(10).items_center().rounded(7).border_1().border_color(t.border).text_size(12)
+      .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.linError = null; this.refresh(cx); cx.notify(); }).child("Try again");
+
+    if (linear) {
+      if (this.linError instanceof KeyError) return message("Linear API key needed",
+        `${this.linError.message}\n\nCreate a personal API key in Linear (Settings → Security & access) and save it in 1Password as an API Credential named “Linear API Key” in your Personal vault, or point data/issues/linear.json at another op:// reference.`, retry);
+      if (!this.lin) return this.linError ? message("Couldn't reach Linear", String(this.linError.message ?? this.linError), retry)
+        : message("Connecting to Linear…", "1Password may ask you to approve reading the API key.");
+      if (!team || this.pickingTeam) return panel.child(header).child(v_flex().id("linear-teams").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
+        .child(this.heading("Show issues from", t))
+        .children(this.lin.teams.map((x) => h_flex().id(`team-${x.id}`).flex_none().px(10).py(7).gap(10).items_center().rounded(7).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.setTeam(x, cx))
+          .child(div().w(54).flex_none().text_color(t.dim).child(x.key))
+          .child(div().flex_1().min_w(0).truncate().child(x.name))
+          .child(div().text_color(t.accent).child(x.id === team?.id ? "✓" : "")))));
+    } else if (!this.repo) return message(this.syncing ? "Looking for a repository…" : "No repository yet",
+      "Focus a terminal inside a GitHub repository and its issues show up here.");
+
     return panel
-      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().size(14).flex_none().when(this.icons, (e) => e.child(svg(icon("issue")).size(14).text_color(t.ansi2))))
-        .child(div().font_semibold().child("Issues"))
-        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).text_right().truncate().child(this.repo ?? ""))
-        .child(h_flex().id("issues-refresh").h(26).px(8).gap(5).flex_none().items_center().rounded(7).border_1().border_color(t.border).text_size(12).text_color(t.muted)
-          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { this.refresh(cx); cx.notify(); })
-          .child(this.syncing
-            ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
-            : div().size(12).when(this.icons, (e) => e.child(svg(icon("refresh")).size(12))))
-          .child(this.syncing ? "Syncing" : "Refresh")))
+      .child(header)
       .child(v_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
         .child(h_flex().gap(6).items_center()
           .child(div().id("issues-filter").flex_1().min_w(0).h(28).px(9).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
@@ -372,11 +488,11 @@ export default class Issues extends View {
             .child(this.segment("filter-all", "All", !this.mine, t, (_e, cx) => { this.mine = false; cx.notify(); }))
             .child(this.segment("filter-mine", "Mine", this.mine, t, (_e, cx) => { this.mine = true; cx.notify(); })))))
       .child(v_flex().id("issues-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
-        .when(Boolean(this.error) && list.length > 0, (e) => e.child(div().px(10).py(4).text_size(11).text_color(t.ansi1).child(this.error)))
+        .when(Boolean(error) && list.length > 0, (e) => e.child(div().px(10).py(4).text_size(11).text_color(t.ansi1).child(error)))
         .when(this.mentioned.length > 0, (e) => e.child(this.heading("In this terminal", t))
           .children(this.mentioned.map((i) => this.row(i, t, "mentioned")))
           .child(this.heading(`${this.state === "OPEN" ? "Open" : "Closed"} issues${this.mine ? " assigned to you" : ""}`, t)))
         .children(list.map((i) => this.row(i, t)))
-        .when(!list.length, (e) => e.child(div().px(16).py(28).text_size(12).text_center().text_color(this.error ? t.ansi1 : t.dim).child(empty))));
+        .when(!list.length, (e) => e.child(div().px(16).py(28).text_size(12).text_center().text_color(error ? t.ansi1 : t.dim).child(empty))));
   }
 }

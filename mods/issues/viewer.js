@@ -1,6 +1,6 @@
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, TextareaState, Textarea } from "gpui-base";
-import { exec, theme, openOverlay, closeOverlay, setShared, window } from "herdr";
+import { exec, theme, openOverlay, closeOverlay, setShared, window, run } from "herdr";
 import { icons, icon, avatarPath, loadAvatar } from "./icons.js";
 import { blocks, picture, failed, loadPicture } from "./pictures.js";
 
@@ -46,7 +46,7 @@ function linkify(markdown, repo) {
 
 // gh says app/name for apps, the REST API name[bot]; GitHub shows the name with a bot badge.
 const login = (user) => user?.login ?? "ghost";
-const shown = (name) => name.replace(/^app\//, "").replace(/\[bot\]$/, "");
+const shown = (name) => name.replace(/^(?:app|linear):/, "").replace(/^app\//, "").replace(/\[bot\]$/, "");
 const bot = (name) => /^app\/|\[bot\]$/.test(name);
 
 function reactions(r) {
@@ -96,9 +96,12 @@ function timeline(raw) {
 }
 
 // GitHub's Copy link, with the reference and number beside it: a popup of the panel's mod.
-export function copyMenu({ repo, number, title, url }, at) {
-  openOverlay({ mod: "issues", kind: "popup", width: 300, height: 222, ...(at ? { at } : {}),
-    props: { copyMenu: { url: url ?? `https://github.com/${repo}/issues/${number}`, ref: `${repo}#${number}`, number: `#${number}`, title: title ? `#${number} ${title}` : null } } });
+// A Linear issue has an identifier (AEST-12) in place of repo and number.
+export function copyMenu({ repo, number, title, url, identifier }, at) {
+  const menu = identifier
+    ? { url, ref: null, number: identifier, title: title ? `${identifier} ${title}` : null }
+    : { url: url ?? `https://github.com/${repo}/issues/${number}`, ref: `${repo}#${number}`, number: `#${number}`, title: title ? `#${number} ${title}` : null };
+  openOverlay({ mod: "issues", kind: "popup", width: 300, height: menu.ref ? 222 : 170, ...(at ? { at } : {}), props: { copyMenu: menu } });
 }
 
 // A label as GitHub tints it: its color faint behind, its color as text unless too dark to read.
@@ -114,8 +117,9 @@ export function labelChip(l, t) {
 // timeline load behind it. Links to other issues and pull requests open here
 // too, with Back to return.
 export class Viewer {
-  constructor({ repo, number, on, data, me }, overlay, cx) {
-    this.repo = repo; this.number = number; this.on = on; this.me = me; this.overlay = overlay;
+  constructor({ repo, number, on, data, me, keys, space, folder }, overlay, cx) {
+    this.repo = repo; this.number = number; this.on = on; this.me = me; this.keys = keys; this.overlay = overlay;
+    this.space = space; this.folder = folder;
     this.history = []; this.cache = {}; this.timelines = {}; this.labels = {}; this.tab = "write";
     if (data) this.cache[`${repo}#${number}`] = data;
     this.reply = TextareaState.new({ placeholder: "Use Markdown to format your comment" });
@@ -127,6 +131,23 @@ export class Viewer {
   }
 
   id() { return `${this.repo}#${this.number}`; }
+
+  linkify(markdown) { return linkify(markdown, this.repo); }
+
+  // What a new agent is told: it reads the issue itself (gh here, Linear's MCP connector there).
+  agentTask(i) {
+    return `Work on GitHub issue ${this.repo}#${i.number}: "${i.title}" (${i.url}). `
+      + `Read it and its comments first with \`gh issue view ${i.number} -R ${this.repo} --comments\`, then plan and do the work in this folder. `
+      + `Reference ${this.repo}#${i.number} in commits and the pull request (e.g. "Fixes #${i.number}").`;
+  }
+
+  // A Claude Code agent on this issue, in a new tab of the space the panel was in.
+  startAgent() {
+    const i = this.issue;
+    run("tab.new", { name: i.identifier ?? `#${i.number}`, argv: ["claude"], task: this.agentTask(i),
+      ...(this.space ? { space: this.space } : {}), ...(this.folder ? { folder: this.folder } : {}) });
+    closeOverlay(this.overlay);
+  }
 
   load(cx) {
     const repo = this.repo, number = this.number, id = this.id(), current = () => this.id() === id;
@@ -277,7 +298,7 @@ export class Viewer {
   markdown(key, body, t, cx) {
     const parts = blocks(body);
     return v_flex().gap(12).children(parts.map((b, n) => b.image ? this.picture(`${key}-${n}`, b, t, cx)
-      : TextView.markdown(`${key}-${n}`, linkify(b.text, this.repo)).selectable(true).on_link_click((url, cx) => this.link(url, cx))));
+      : TextView.markdown(`${key}-${n}`, this.linkify(b.text)).selectable(true).on_link_click((url, cx) => this.link(url, cx))));
   }
 
   // As GitHub sizes one: its width attribute, else its own, never wider than the column.
@@ -361,7 +382,7 @@ export class Viewer {
         .child(this.tab === "write"
           ? div().id("issue-reply").px(12).py(10).bg(t.background).cursor_text().child(Textarea.new(this.reply).w_full().text_size(14).text_color(t.foreground))
           : div().px(16).py(14).min_h(110).bg(t.background).text_size(14).child(text
-            ? TextView.markdown("issue-preview", linkify(this.reply.value(), this.repo)).on_link_click((url, cx) => this.link(url, cx))
+            ? TextView.markdown("issue-preview", this.linkify(this.reply.value())).on_link_click((url, cx) => this.link(url, cx))
             : div().text_color(t.muted).child("Nothing to preview")))
         .child(h_flex().px(12).py(10).gap(8).items_center().bg(t.background).border_t(1).border_color(t.border)
           .child(div().flex_1().text_size(12).text_color(t.muted).child("Markdown is supported · Ctrl+Enter comments"))
@@ -434,6 +455,7 @@ export class Viewer {
       .when(this.loading || Boolean(this.busy), (e) => e.child(h_flex().gap(6).items_center().text_size(12).text_color(t.muted)
         .child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(this.busy ?? "Refreshing")))
       .when(Boolean(i) && !this.loading && !this.busy, (e) => e.child(this.button("issue-refresh", "Refresh", t, (_e, cx) => { this.load(cx); cx.notify(); }, { glyph: "refresh" })))
+      .when(Boolean(i) && !i?.url.includes("/pull/"), (e) => e.child(this.button("issue-agent", "Start agent", t, () => this.startAgent(), { glyph: "agent" })))
       .when(Boolean(i), (e) => e.child(this.button("issue-copy", "Copy", t, () => copyMenu({ repo: this.repo, number: i.number, title: i.title, url: i.url }), { glyph: "copy" })))
       .when(Boolean(i), (e) => e.child(this.button("issue-github", "Open on GitHub", t, () => openUrl(i.url), { glyph: "external" })))
       .child(this.button("issue-close", "", t, () => closeOverlay(this.overlay), { glyph: "close" }));
