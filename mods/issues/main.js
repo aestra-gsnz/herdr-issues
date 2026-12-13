@@ -2,7 +2,8 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, hc, run, layout, theme, openOverlay, closeOverlay, notify, props, appHome, shared, setShared } from "herdr";
 import * as fs from "fs/promises";
-import { Viewer, FIELDS, copyMenu, openUrl } from "./viewer.js";
+import { Viewer, FIELDS, copyMenu } from "./viewer.js";
+import { LinearViewer } from "./linear-viewer.js";
 import { KeyError, KEY_FILE, workspace, projects, openIssues, closedIssues, updatedSince } from "./linear.js";
 // A Linear cache older than this, without the issues' projects, starts with a full fetch.
 const LINEAR_VERSION = 3;
@@ -85,8 +86,9 @@ async function save(repo, store) {
 // { button: true }); or one issue, the sort menu or the copy menu, as an overlay of the panel.
 export default class Issues extends View {
   init(_props, cx) {
-    const { issue, overlay, sortMenu, copyMenu: copying, button } = props() ?? {};
+    const { issue, linear, overlay, sortMenu, copyMenu: copying, button } = props() ?? {};
     if (issue) { this.viewer = new Viewer(issue, overlay, cx); return; }
+    if (linear) { this.viewer = new LinearViewer(linear, overlay, cx); return; }
     if (sortMenu) { this.menu = overlay; return; }
     if (copying) { this.copying = { ...copying, overlay }; return; }
     if (button) {
@@ -336,7 +338,11 @@ export default class Issues extends View {
 
   // The dialog gets the issue in full when the list has it, so it shows at once.
   open(number) {
-    if (this.isLinear()) { const i = this.issues().find((x) => x.number === number); if (i) openUrl(i.url); return; }
+    if (this.isLinear()) {
+      const i = this.issues().find((x) => x.number === number);
+      if (i) openOverlay({ mod: "issues", kind: "dialog", width: 0.86, height: 0.9, props: { linear: { identifier: i.identifier, me: this.linearWorkspace?.me } } });
+      return;
+    }
     const data = this.issues().find((i) => i.number === number) ?? null;
     openOverlay({ mod: "issues", kind: "dialog", width: 0.86, height: 0.9, props: { issue: { repo: this.repo, number, on: this.repoOn ?? null, data, me: this.me } } });
   }

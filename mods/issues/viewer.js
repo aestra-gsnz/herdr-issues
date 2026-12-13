@@ -46,7 +46,7 @@ function linkify(markdown, repo) {
 
 // gh says app/name for apps, the REST API name[bot]; GitHub shows the name with a bot badge.
 const login = (user) => user?.login ?? "ghost";
-const shown = (name) => name.replace(/^app\//, "").replace(/\[bot\]$/, "");
+const shown = (name) => name.replace(/^(?:app\/|linear:)/, "").replace(/\[bot\]$/, "");
 const bot = (name) => /^app\/|\[bot\]$/.test(name);
 
 function reactions(r) {
@@ -130,6 +130,9 @@ export class Viewer {
   }
 
   id() { return `${this.repo}#${this.number}`; }
+
+  // References in an issue's text that become links (LinearViewer has its own).
+  linkify(markdown) { return linkify(markdown, this.repo); }
 
   load(cx) {
     const repo = this.repo, number = this.number, id = this.id(), current = () => this.id() === id;
@@ -280,7 +283,7 @@ export class Viewer {
   markdown(key, body, t, cx) {
     const parts = blocks(body);
     return v_flex().gap(12).children(parts.map((b, n) => b.image ? this.picture(`${key}-${n}`, b, t, cx)
-      : TextView.markdown(`${key}-${n}`, linkify(b.text, this.repo)).selectable(true).on_link_click((url, cx) => this.link(url, cx))));
+      : TextView.markdown(`${key}-${n}`, this.linkify(b.text)).selectable(true).on_link_click((url, cx) => this.link(url, cx))));
   }
 
   // As GitHub sizes one: its width attribute, else its own, never wider than the column.
@@ -364,7 +367,7 @@ export class Viewer {
         .child(this.tab === "write"
           ? div().id("issue-reply").px(12).py(10).bg(t.background).cursor_text().child(Textarea.new(this.reply).w_full().text_size(14).text_color(t.foreground))
           : div().px(16).py(14).min_h(110).bg(t.background).text_size(14).child(text
-            ? TextView.markdown("issue-preview", linkify(this.reply.value(), this.repo)).on_link_click((url, cx) => this.link(url, cx))
+            ? TextView.markdown("issue-preview", this.linkify(this.reply.value())).on_link_click((url, cx) => this.link(url, cx))
             : div().text_color(t.muted).child("Nothing to preview")))
         .child(h_flex().px(12).py(10).gap(8).items_center().bg(t.background).border_t(1).border_color(t.border)
           .child(div().flex_1().text_size(12).text_color(t.muted).child("Markdown is supported · Ctrl+Enter comments"))
