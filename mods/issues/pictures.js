@@ -1,9 +1,9 @@
 import * as fs from "fs/promises";
 import { appHome, exec, window } from "herdr";
+import { SH, asAccount } from "./gh.js";
 import { KEY_FILE, keyCommand } from "./linear.js";
 
 // Windows has no sh on PATH; Git for Windows ships one, with sed and curl.
-const SH = () => (window()?.platform === "windows" ? "C:/Program Files/Git/bin/sh.exe" : "sh");
 
 // The markdown view draws no images, so the screenshots in issues are cut out
 // of the text and drawn between its runs, from a copy in the data folder.
@@ -66,8 +66,9 @@ export const picture = (url) => typeof pictures[url] === "object" ? pictures[url
 export const failed = (url) => pictures[url] === "missing";
 
 // Starts the download the first time a URL is asked for: a promise that
-// resolves once it's ready or failed.
-export function loadPicture(url) {
+// resolves once it's ready or failed. `as` is the GitHub account whose token
+// fetches github.com images (the repository's owner), as gh.js picks it.
+export function loadPicture(url, as) {
   if (pictures[url] !== undefined) return null;
   pictures[url] = "loading";
   return (async () => {
@@ -82,7 +83,7 @@ export function loadPicture(url) {
         // command's output, to Linear only.
         const linear = /^https:\/\/uploads\.linear\.app\//.test(url), command = linear ? await keyCommand() : null;
         const r = await exec(SH(), ["-c", /^https:\/\/github\.com\//.test(url)
-          ? 'gh auth token | sed "s/^/Authorization: token /" | curl -sfL --max-time 30 -H @- -o "$1" "$2" || { rm -f "$1"; exit 1; }'
+          ? asAccount(as) + 'gh auth token | sed "s/^/Authorization: token /" | curl -sfL --max-time 30 -H @- -o "$1" "$2" || { rm -f "$1"; exit 1; }'
           : command
           ? 'f=$1 u=$2; shift 3; "$@" | head -n 1 | sed "s/^/Authorization: /" | curl -sfL --max-time 30 -H @- -o "$f" "$u" || { rm -f "$f"; exit 1; }'
           : linear
