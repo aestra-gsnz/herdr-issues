@@ -3,6 +3,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, hc, run, layout, theme, openOverlay, closeOverlay, notify, props, appHome, shared, setShared } from "herdr";
 import * as fs from "fs/promises";
 import { Viewer, FIELDS, copyMenu } from "./viewer.js";
+import { gh, owner } from "./gh.js";
 import { LinearViewer } from "./linear-viewer.js";
 import { KeyError, KEY_FILE, workspace, projects, issue, mentions as linearMentions, openIssues, closedIssues, updatedSince } from "./linear.js";
 // A Linear cache older than this, without the issues' projects, starts with a full fetch.
@@ -136,20 +137,24 @@ export default class Issues extends View {
 
   context() { return JSON.stringify([this.where(), focused()?.space]); }
 
-  // gh resolves the repo from the folder's remotes; a hit is kept per folder.
+  // gh resolves the repo from the folder's remotes, as the account that owns one
+  // of them if gh has it (a private repo of a second account); a hit is kept per folder.
   async repoFor(cwd, on) {
     const id = JSON.stringify([cwd, on]);
     if (!this.repos[id]) {
-      const r = await exec("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], { cwd, on });
+      const remotes = await exec("git", ["remote", "-v"], { cwd, on }).catch(() => null);
+      const as = [...(remotes?.code === 0 ? remotes.stdout : "").matchAll(/github\.com[:/]([^/\s]+)\//g)].map((m) => m[1]);
+      const r = await gh(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], { cwd, on, as });
       if (r.code === 0) { this.repos[id] = r.stdout.trim(); localStorage.setItem("repos", JSON.stringify(this.repos)); }
     }
     return this.repos[id] ?? null;
   }
 
-  async login(on) {
-    const id = on ?? "";
+  // Who "assigned to me" means: the account the repo's calls run as.
+  async login(on, repo) {
+    const id = JSON.stringify([on ?? "", owner(repo)]);
     if (!this.logins[id]) {
-      const r = await exec("gh", ["api", "user", "-q", ".login"], { on });
+      const r = await gh(["api", "user", "-q", ".login"], { on, as: owner(repo) });
       if (r.code === 0) { this.logins[id] = r.stdout.trim(); localStorage.setItem("logins", JSON.stringify(this.logins)); }
     }
     return this.logins[id];
@@ -168,7 +173,7 @@ export default class Issues extends View {
   async pull(repo, store, on) {
     const started = Date.now(), full = store.version !== VERSION || started - store.full > RESYNC;
     const list = async (args) => {
-      const r = await exec("gh", ["issue", "list", "-R", repo, ...args, "--json", FIELDS], { on });
+      const r = await gh(["issue", "list", "-R", repo, ...args, "--json", FIELDS], { on, as: owner(repo) });
       if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
       return JSON.parse(r.stdout);
     };
@@ -278,7 +283,7 @@ export default class Issues extends View {
         if (!repo) return;
         const store = await this.store(repo);
         cx.notify();
-        this.me = await this.login(this.repoOn);
+        this.me = await this.login(this.repoOn, repo);
         if (await this.pull(repo, store, this.repoOn)) cx.notify();
         if (this.context() === context) this.error = null;
       } catch (e) { if (this.context() === context) this.error = String(e?.message ?? e); }
@@ -300,8 +305,9 @@ export default class Issues extends View {
       const config = JSON.parse(await fs.readFile(`${folder()}/github.json`, "utf8").catch(() => "{}"));
       const owners = Array.isArray(config.owners) && config.owners.length ? config.owners.map(String) : [""];
       const found = [];
-      for (const owner of owners) {
-        const r = await exec("gh", ["repo", "list", ...(owner ? [owner] : []), "--limit", "200", "--no-archived", "--json", "nameWithOwner,hasIssuesEnabled"]).catch(() => null);
+      // Each owner's list as that account, if gh has it, so its private repos are in it.
+      for (const name of owners) {
+        const r = await gh(["repo", "list", ...(name ? [name] : []), "--limit", "200", "--no-archived", "--json", "nameWithOwner,hasIssuesEnabled"], { as: name }).catch(() => null);
         if (r?.code === 0) found.push(...JSON.parse(r.stdout).filter((x) => x.hasIssuesEnabled).map((x) => x.nameWithOwner));
       }
       this.ownRepos = found.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
@@ -321,7 +327,7 @@ export default class Issues extends View {
     const store = this.stores[repo];
     if (!store) return;
     cx.spawn(async (cx) => {
-      const r = await exec("gh", ["issue", "view", String(number), "-R", repo, "--json", FIELDS], { on }).catch(() => null);
+      const r = await gh(["issue", "view", String(number), "-R", repo, "--json", FIELDS], { on, as: owner(repo) }).catch(() => null);
       if (r?.code !== 0) return;
       upsert(store, [JSON.parse(r.stdout)]);
       await save(repo, store).catch(() => null);
@@ -368,7 +374,7 @@ export default class Issues extends View {
             store.known[n] = i && { number: i.number, title: i.title, state: i.state, identifier: i.identifier, status: i.status };
             continue;
           }
-          const v = await exec("gh", ["issue", "view", String(n), "-R", repo, "--json", "number,title,state"], { on: this.repoOn ?? null });
+          const v = await gh(["issue", "view", String(n), "-R", repo, "--json", "number,title,state"], { on: this.repoOn ?? null, as: owner(repo) });
           store.known[n] = v.code === 0 ? JSON.parse(v.stdout) : null;
         }
         if (repo !== this.listKey()) return;
